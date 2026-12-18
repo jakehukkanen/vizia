@@ -97,8 +97,12 @@ impl View for Button {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|window_event, meta| match window_event {
             WindowEvent::PressDown { mouse } => {
-                // A queued MouseUp may already have run before this deferred PressDown.
-                if *mouse && cx.mouse().left.state == MouseButtonState::Pressed {
+                // PressDown can bubble from a child or arrive after a release and another press.
+                if *mouse
+                    && meta.target == cx.current()
+                    && cx.mouse().left.state == MouseButtonState::Pressed
+                    && cx.mouse().left.pressed == cx.current()
+                {
                     cx.capture();
                 }
                 cx.focus();
@@ -144,10 +148,16 @@ mod tests {
 
     fn dispatch(cx: &mut Context, events: impl IntoIterator<Item = WindowEvent>) {
         for event in events {
-            cx.emit(event);
+            cx.emit_custom(Event::new(event).origin(Entity::root()).target(Entity::root()));
         }
         let mut manager = EventManager::new();
         while manager.flush_events(cx) {}
+    }
+
+    fn place_side_by_side(cx: &mut Context, a: Entity, b: Entity) {
+        cx.cache.set_bounds(Entity::root(), BoundingBox { x: 0.0, y: 0.0, w: 40.0, h: 20.0 });
+        cx.cache.set_bounds(a, BoundingBox { x: 0.0, y: 0.0, w: 20.0, h: 20.0 });
+        cx.cache.set_bounds(b, BoundingBox { x: 20.0, y: 0.0, w: 20.0, h: 20.0 });
     }
 
     #[test]
@@ -156,12 +166,14 @@ mod tests {
         let clicks = Rc::default();
         let a = button(&mut cx, &clicks);
         let b = button(&mut cx, &clicks);
+        place_side_by_side(&mut cx, a, b);
+        dispatch(&mut cx, [WindowEvent::MouseEnter]);
 
-        let mut click = |target| {
-            cx.hovered = target;
+        let mut click = |target, x| {
             dispatch(
                 &mut cx,
                 [
+                    WindowEvent::MouseMove(x, 10.0),
                     WindowEvent::MouseDown(MouseButton::Left),
                     WindowEvent::MouseUp(MouseButton::Left),
                 ],
@@ -170,10 +182,57 @@ mod tests {
             assert_eq!(cx.focused, target);
         };
 
-        click(a);
+        click(a, 10.0);
         assert_eq!(*clicks.borrow(), [a]);
-        click(b);
+        click(b, 30.0);
         assert_eq!(*clicks.borrow(), [a, b]);
+    }
+
+    #[test]
+    fn deferred_press_does_not_steal_capture_from_a_later_mouse_down() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        let a = button(&mut cx, &clicks);
+        let b = Element::new(&mut cx)
+            .on_mouse_down(|cx, _| cx.capture())
+            .on_mouse_up(|cx, _| cx.release())
+            .entity();
+        place_side_by_side(&mut cx, a, b);
+
+        dispatch(
+            &mut cx,
+            [
+                WindowEvent::MouseEnter,
+                WindowEvent::MouseMove(10.0, 10.0),
+                WindowEvent::MouseDown(MouseButton::Left),
+                WindowEvent::MouseUp(MouseButton::Left),
+                WindowEvent::MouseMove(30.0, 10.0),
+                WindowEvent::MouseDown(MouseButton::Left),
+            ],
+        );
+        assert_eq!(*clicks.borrow(), [a]);
+        assert_eq!(cx.mouse.left.pressed, b);
+        assert_eq!(cx.captured, b);
+
+        dispatch(
+            &mut cx,
+            [WindowEvent::MouseMove(10.0, 10.0), WindowEvent::MouseUp(MouseButton::Left)],
+        );
+        assert_eq!(cx.captured, Entity::null());
+    }
+
+    #[test]
+    fn bubbled_press_does_not_steal_capture_from_child() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        let parent = button(&mut cx, &clicks);
+        let child = cx.with_current(parent, |cx| {
+            Element::new(cx).on_mouse_down(|cx, _| cx.capture()).entity()
+        });
+        cx.hovered = child;
+        cx.mouse.cursorx = 10.0;
+        dispatch(&mut cx, [WindowEvent::MouseDown(MouseButton::Left)]);
+        assert_eq!(cx.captured, child);
     }
 
     #[test]
