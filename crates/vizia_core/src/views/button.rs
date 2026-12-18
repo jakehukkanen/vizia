@@ -97,8 +97,9 @@ impl View for Button {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|window_event, meta| match window_event {
             WindowEvent::PressDown { mouse } => {
-                if *mouse {
-                    cx.capture()
+                // A queued MouseUp may already have run before this deferred PressDown.
+                if *mouse && cx.mouse().left.state == MouseButtonState::Pressed {
+                    cx.capture();
                 }
                 cx.focus();
             }
@@ -127,5 +128,94 @@ impl View for Button {
 
             _ => {}
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventManager;
+    use std::{cell::RefCell, rc::Rc};
+
+    fn button(cx: &mut Context, clicks: &Rc<RefCell<Vec<Entity>>>) -> Entity {
+        let clicks = Rc::clone(clicks);
+        Button::new(cx, move |cx| clicks.borrow_mut().push(cx.current()), Element::new).entity()
+    }
+
+    fn dispatch(cx: &mut Context, events: impl IntoIterator<Item = WindowEvent>) {
+        for event in events {
+            cx.emit(event);
+        }
+        let mut manager = EventManager::new();
+        while manager.flush_events(cx) {}
+    }
+
+    #[test]
+    fn batched_click_does_not_capture_the_next_click() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        let a = button(&mut cx, &clicks);
+        let b = button(&mut cx, &clicks);
+
+        let mut click = |target| {
+            cx.hovered = target;
+            dispatch(
+                &mut cx,
+                [
+                    WindowEvent::MouseDown(MouseButton::Left),
+                    WindowEvent::MouseUp(MouseButton::Left),
+                ],
+            );
+            assert_eq!(cx.captured, Entity::null());
+            assert_eq!(cx.focused, target);
+        };
+
+        click(a);
+        assert_eq!(*clicks.borrow(), [a]);
+        click(b);
+        assert_eq!(*clicks.borrow(), [a, b]);
+    }
+
+    #[test]
+    fn held_button_captures_until_release() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        let a = button(&mut cx, &clicks);
+        cx.hovered = a;
+        dispatch(&mut cx, [WindowEvent::MouseDown(MouseButton::Left)]);
+        assert_eq!(cx.captured, a);
+        assert!(clicks.borrow().is_empty());
+
+        dispatch(&mut cx, [WindowEvent::MouseUp(MouseButton::Left)]);
+        assert_eq!(cx.captured, Entity::null());
+        assert_eq!(*clicks.borrow(), [a]);
+    }
+
+    #[test]
+    fn release_outside_clears_capture_without_clicking() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        cx.hovered = button(&mut cx, &clicks);
+        dispatch(&mut cx, [WindowEvent::MouseDown(MouseButton::Left)]);
+        assert_eq!(cx.captured, cx.hovered);
+
+        cx.hovered = Entity::root();
+        dispatch(&mut cx, [WindowEvent::MouseUp(MouseButton::Left)]);
+        assert_eq!(cx.captured, Entity::null());
+        assert!(clicks.borrow().is_empty());
+    }
+
+    #[test]
+    fn keyboard_activation_does_not_capture() {
+        let mut cx = Context::default();
+        let clicks = Rc::default();
+        let a = button(&mut cx, &clicks);
+        cx.focused = a;
+        dispatch(&mut cx, [WindowEvent::KeyDown(Code::Space, None)]);
+        assert_eq!(cx.captured, Entity::null());
+        assert!(clicks.borrow().is_empty());
+
+        dispatch(&mut cx, [WindowEvent::KeyUp(Code::Space, None)]);
+        assert_eq!(*clicks.borrow(), [a]);
     }
 }
